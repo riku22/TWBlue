@@ -74,8 +74,11 @@ def connect_event(parent, event, func, menuitem=None, *args, **kwargs):
 
 def connectExitFunction(exitFunction):
     """ This connect the events in WX when an user is  turning off the machine."""
-    wx.GetApp().Bind(wx.EVT_QUERY_END_SESSION, exitFunction)
-    wx.GetApp().Bind(wx.EVT_END_SESSION, exitFunction)
+    app = wx.GetApp()
+    # Accept the query without doing any work. Do not call Skip(): the default
+    # handler would close the main window and could show the exit dialog.
+    app.Bind(wx.EVT_QUERY_END_SESSION, lambda event: None)
+    app.Bind(wx.EVT_END_SESSION, exitFunction)
 
 class BaseDialog(wx.Dialog):
     def __init__(self, *args, **kwargs):

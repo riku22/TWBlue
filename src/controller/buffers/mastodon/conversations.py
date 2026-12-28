@@ -107,32 +107,37 @@ class ConversationListBuffer(BaseBuffer):
     def order_buffer(self, data):
         num = 0
         focus_object = None
-        if self.session.db.get(self.name) == None:
-            self.session.db[self.name] = []
-        objects = self.session.db[self.name]
-        for i in data:
-            # Deleted conversations handling.
-            if i.last_status == None:
-                continue
-            position = self.get_item_position(i)
-            if position != None:
-                conversation = self.session.db[self.name][position]
-                if conversation.last_status.id != i.last_status.id:
-                    focus_object = i
-                    objects.pop(position)
-                    self.buffer.list.remove_item(position)
+        removed_positions = []
+        with self.session._db_lock:
+            if self.session.db.get(self.name) == None:
+                self.session.db[self.name] = []
+            objects = self.session.db[self.name]
+            for i in data:
+                # Deleted conversations handling.
+                if i.last_status == None:
+                    continue
+                position = self.get_item_position(i)
+                if position != None:
+                    conversation = self.session.db[self.name][position]
+                    if conversation.last_status.id != i.last_status.id:
+                        focus_object = i
+                        objects.pop(position)
+                        removed_positions.append(position)
+                        if self.session.settings["general"]["reverse_timelines"] == False:
+                            objects.append(i)
+                        else:
+                            objects.insert(0, i)
+                        num = num+1
+                else:
                     if self.session.settings["general"]["reverse_timelines"] == False:
                         objects.append(i)
                     else:
                         objects.insert(0, i)
                     num = num+1
-            else:
-                if self.session.settings["general"]["reverse_timelines"] == False:
-                    objects.append(i)
-                else:
-                    objects.insert(0, i)
-                num = num+1
-        self.session.db[self.name] = objects
+            self.session.db[self.name] = objects
+        # Touch the GUI only after releasing the lock, to avoid a deadlock.
+        for position in removed_positions:
+            self.buffer.list.remove_item(position)
         if focus_object == None:
             return (-1, num)
         new_position = self.get_item_position(focus_object)

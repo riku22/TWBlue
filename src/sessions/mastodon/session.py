@@ -39,6 +39,9 @@ class Session(base.baseSession):
         self.user_stream = None
         self.direct_stream = None
         self._stream_lock = threading.Lock()
+        # Protects self.db while it is updated or saved.
+        self._db_lock = threading.RLock()
+        self._accept_events = True
         pub.subscribe(self.on_status, "mastodon.status_received")
         pub.subscribe(self.on_status_updated, "mastodon.status_updated")
         pub.subscribe(self.on_notification, "mastodon.notification_received")
@@ -176,81 +179,87 @@ class Session(base.baseSession):
             self.db["muted_users"] = []
 
     def order_buffer(self, name, data, ignore_older=False):
-        num = 0
-        last_id = None
-        if self.db.get(name) == None:
-            self.db[name] = []
-        objects = self.db[name]
-        if ignore_older and len(self.db[name]) > 0:
-            # We use the newest chronological ID to avoid ignoring new items 
-            # if pinned posts are at the start/end of the list.
-            if self.settings["general"]["reverse_timelines"] == False:
-                last_id = max(item.id for item in self.db[name])
-            else:
-                last_id = max(item.id for item in self.db[name])
-        for i in data:
-            # handle empty notifications.
-            post_types = ["status", "mention", "reblog", "favourite", "update", "poll"]
-            if hasattr(i, "type") and i.type in post_types and i.status == None:
-                continue
-            if ignore_older and last_id != None:
-                if i.id < last_id:
-                    log.error("Ignoring an older tweet... Last id: {0}, tweet id: {1}".format(last_id, i.id))
+        with self._db_lock:
+            num = 0
+            last_id = None
+            if self.db.get(name) == None:
+                self.db[name] = []
+            objects = self.db[name]
+            if ignore_older and len(self.db[name]) > 0:
+                # We use the newest chronological ID to avoid ignoring new items 
+                # if pinned posts are at the start/end of the list.
+                if self.settings["general"]["reverse_timelines"] == False:
+                    last_id = max(item.id for item in self.db[name])
+                else:
+                    last_id = max(item.id for item in self.db[name])
+            for i in data:
+                # handle empty notifications.
+                post_types = ["status", "mention", "reblog", "favourite", "update", "poll"]
+                if hasattr(i, "type") and i.type in post_types and i.status == None:
                     continue
-            if utils.find_item(i, self.db[name]) == None:
-                filter_status = utils.evaluate_filters(post=i, current_context=utils.get_current_context(name))
-                if filter_status == "hide":
-                    continue
+                if ignore_older and last_id != None:
+                    if i.id < last_id:
+                        log.error("Ignoring an older tweet... Last id: {0}, tweet id: {1}".format(last_id, i.id))
+                        continue
+                if utils.find_item(i, self.db[name]) == None:
+                    filter_status = utils.evaluate_filters(post=i, current_context=utils.get_current_context(name))
+                    if filter_status == "hide":
+                        continue
                 
-                is_pinned = getattr(i, "pinned", False) or (isinstance(i, dict) and i.get("pinned", False))
-                # Only apply pinning logic in user timelines or the 'sent' buffer.
-                if not name.endswith("-timeline") and name != "sent":
-                    is_pinned = False
+                    is_pinned = getattr(i, "pinned", False) or (isinstance(i, dict) and i.get("pinned", False))
+                    # Only apply pinning logic in user timelines or the 'sent' buffer.
+                    if not name.endswith("-timeline") and name != "sent":
+                        is_pinned = False
                 
-                if self.settings["general"]["reverse_timelines"] == False: 
-                    # Standard (Old -> New). Pinned items are at the end.
-                    if is_pinned:
-                        objects.append(i)
-                    else:
-                        # Insert before pinned items
-                        insert_idx = len(objects)
-                        for obj in reversed(objects):
-                            obj_pinned = getattr(obj, "pinned", False) or (isinstance(obj, dict) and obj.get("pinned", False))
-                            if obj_pinned:
-                                insert_idx -= 1
-                            else:
-                                break
-                        objects.insert(insert_idx, i)
-                else: 
-                    # Reverse (New -> Old). Pinned items are at the start.
-                    if is_pinned:
-                        objects.insert(0, i)
-                    else:
-                        # Insert after pinned items
-                        insert_idx = 0
-                        for obj in objects:
-                            obj_pinned = getattr(obj, "pinned", False) or (isinstance(obj, dict) and obj.get("pinned", False))
-                            if obj_pinned:
-                                insert_idx += 1
-                            else:
-                                break
-                        objects.insert(insert_idx, i)
-                num = num+1
-        self.db[name] = objects
-        return num
+                    if self.settings["general"]["reverse_timelines"] == False: 
+                        # Standard (Old -> New). Pinned items are at the end.
+                        if is_pinned:
+                            objects.append(i)
+                        else:
+                            # Insert before pinned items
+                            insert_idx = len(objects)
+                            for obj in reversed(objects):
+                                obj_pinned = getattr(obj, "pinned", False) or (isinstance(obj, dict) and obj.get("pinned", False))
+                                if obj_pinned:
+                                    insert_idx -= 1
+                                else:
+                                    break
+                            objects.insert(insert_idx, i)
+                    else: 
+                        # Reverse (New -> Old). Pinned items are at the start.
+                        if is_pinned:
+                            objects.insert(0, i)
+                        else:
+                            # Insert after pinned items
+                            insert_idx = 0
+                            for obj in objects:
+                                obj_pinned = getattr(obj, "pinned", False) or (isinstance(obj, dict) and obj.get("pinned", False))
+                                if obj_pinned:
+                                    insert_idx += 1
+                                else:
+                                    break
+                            objects.insert(insert_idx, i)
+                    num = num+1
+            self.db[name] = objects
+            return num
 
     def update_item(self, name, item):
-        if name not in self.db:
+        with self._db_lock:
+            if name not in self.db:
+                return False
+            items = self.db[name]
+            if type(items) != list:
+                return False
+            # determine item position in buffer.
+            item_position = next((x for x in range(len(items)) if items[x].id == item.id), None)
+            if item_position != None:
+                self.db[name][item_position] = item
+                return item_position
             return False
-        items = self.db[name]
-        if type(items) != list:
-            return False
-        # determine item position in buffer.
-        item_position = next((x for x in range(len(items)) if items[x].id == item.id), None)
-        if item_position != None:
-            self.db[name][item_position] = item
-            return item_position
-        return False
+
+    def save_persistent_data(self):
+        with self._db_lock:
+            super(Session, self).save_persistent_data()
 
     def api_call(self, call_name, action="", _sound=None, report_success=False, report_failure=True, preexec_message="", *args, **kwargs):
         finished = False
@@ -474,6 +483,7 @@ class Session(base.baseSession):
             if any(stream is not None and stream.is_alive() for stream in (self.user_stream, self.direct_stream)):
                 log.debug("Streams for session {} are already running.".format(self.get_name()))
                 return
+            self._accept_events = True
             listener = streaming.StreamListener(session_name=self.get_name(), user_id=self.db["user_id"])
             try:
                 stream_healthy = self.api.stream_healthy()
@@ -485,19 +495,23 @@ class Session(base.baseSession):
                 log.exception("Detected streaming unhealthy in {} session.".format(self.get_name()))
 
     def stop_streaming(self):
+        self._accept_events = False
         with self._stream_lock:
             streams = (self.user_stream, self.direct_stream)
             self.user_stream = None
             self.direct_stream = None
+            # close() can block until the server sends more data, so don't wait for it.
             for stream in streams:
-                if stream is None:
-                    continue
-                try:
-                    stream.close()
-                except Exception:
-                    log.exception("Unable to stop a stream for session {}.".format(self.get_name()))
+                if stream is not None:
+                    threading.Thread(target=self._close_stream, args=(stream,), daemon=True).start()
             if any(stream is not None for stream in streams):
-                log.debug("Stopped streams for session {}.".format(self.get_name()))
+                log.debug("Requested stream shutdown for session {}.".format(self.get_name()))
+
+    def _close_stream(self, stream):
+        try:
+            stream.close()
+        except Exception:
+            log.exception("Unable to stop a stream for session {}.".format(self.get_name()))
 
     def check_streams(self):
         pass
@@ -513,22 +527,28 @@ class Session(base.baseSession):
         # Discard processing the status if the streaming sends a tweet for another account.
         if self.get_name() != session_name:
             return
-        buffers = self.check_buffers(status)
-        for b in buffers[::]:
-            num = self.order_buffer(b, [status])
-            if num == 0:
-                buffers.remove(b)
+        with self._db_lock:
+            if not self._accept_events:
+                return
+            buffers = self.check_buffers(status)
+            for b in buffers[::]:
+                num = self.order_buffer(b, [status])
+                if num == 0:
+                    buffers.remove(b)
         pub.sendMessage("mastodon.new_item", session_name=self.get_name(), item=status, _buffers=buffers)
 
     def on_status_updated(self, status, session_name):
         # Discard processing the status if the streaming sends a tweet for another account.
         if self.get_name() != session_name:
             return
-        buffers = {}
-        for b in list(self.db.keys()):
-            updated = self.update_item(b, status)
-            if updated != False:
-                buffers[b] = updated
+        with self._db_lock:
+            if not self._accept_events:
+                return
+            buffers = {}
+            for b in list(self.db.keys()):
+                updated = self.update_item(b, status)
+                if updated != False:
+                    buffers[b] = updated
         pub.sendMessage("mastodon.updated_item", session_name=self.get_name(), item=status, _buffers=buffers)
 
     def on_notification(self, notification, session_name):
@@ -543,12 +563,15 @@ class Session(base.baseSession):
         elif notification.type == "follow":
             buffers = ["followers"]
             obj = notification.account
-        for b in buffers[::]:
-            num = self.order_buffer(b, [obj])
-            if num == 0:
-                buffers.remove(b)
+        with self._db_lock:
+            if not self._accept_events:
+                return
+            for b in buffers[::]:
+                num = self.order_buffer(b, [obj])
+                if num == 0:
+                    buffers.remove(b)
+            # Now, add notification to its buffer.
+            notification_num = self.order_buffer("notifications", [notification])
         pub.sendMessage("mastodon.new_item", session_name=self.get_name(), item=obj, _buffers=buffers)
-        # Now, add notification to its buffer.
-        num = self.order_buffer("notifications", [notification])
-        if num > 0:
+        if notification_num > 0:
             pub.sendMessage("mastodon.new_item", session_name=self.get_name(), item=notification, _buffers=["notifications"])

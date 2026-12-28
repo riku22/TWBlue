@@ -676,14 +676,26 @@ class Controller(object):
         for i in self.buffers: i.save_positions()
         log.debug("Exiting...")
         log.debug("Saving global configuration...")
-        for item in sessions.sessions:
-            if sessions.sessions[item].logged == False:
-                continue
-            if hasattr(sessions.sessions[item], "stop_streaming"):
-                sessions.sessions[item].stop_streaming()
-            sessions.sessions[item].sound.cleaner.cancel()
-            log.debug("Saving database for " +    sessions.sessions[item].session_id)
-            sessions.sessions[item].save_persistent_data()
+        logged_sessions = [session for session in sessions.sessions.values() if session.logged]
+        # Stop streams before saving so they stop changing the cache.
+        # stop_streaming() does not wait for the connections to close.
+        for session in logged_sessions:
+            try:
+                if hasattr(session, "stop_streaming"):
+                    log.debug("Stopping streams for " + session.session_id)
+                    session.stop_streaming()
+                    log.debug("Stopped streams for " + session.session_id)
+                session.sound.cleaner.cancel()
+            except Exception:
+                log.exception("Could not clean up session " + session.session_id)
+        # Then save. Windows may kill the process during shutdown.
+        for session in logged_sessions:
+            try:
+                log.debug("Saving database for " + session.session_id)
+                session.save_persistent_data()
+                log.debug("Saved database for " + session.session_id)
+            except Exception:
+                log.exception("Could not save database for " + session.session_id)
         self.systrayIcon.RemoveIcon()
         pidpath = os.path.join(os.getenv("temp"), "{}.pid".format(application.name))
         if os.path.exists(pidpath):
